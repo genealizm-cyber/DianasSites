@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Для Дианы ❤️</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+  .hud {
+    position: fixed;
+    left: 24px;
+    bottom: 24px;
+    pointer-events: none;
+    font-family: Consolas, "JetBrains Mono", "Courier New", monospace;
+    font-size: 13px;
+    line-height: 1.45;
+    color: rgba(255, 195, 232, 0.75);
+    text-shadow: 0 0 10px rgba(255, 120, 200, 0.5);
+  }
+  .hud .sub {
+    color: rgba(210, 150, 185, 0.5);
+    font-size: 11px;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="scene"></canvas>
+<div class="hud">
+  <div>для Диаши ❤️</div>
+  <div class="sub">потяни, чтобы покрутить</div>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d');
+
+  // --- НАСТРОЙКИ ---
+  const PHRASES = [
+    "Диана",
+    "Диаша",
+    "Котёночек",
+    "Я тебя люблю",
+    "I love you",
+    "Дианочка",
+    "Люблю тебя",
+    "Мой котёночек",
+    "Ты моё всё",
+    "Солнышко",
+    "Самая лучшая",
+    "Навсегда",
+    "Je t'aime",
+    "Ti amo",
+    "愛してる"
+  ];
+
+  const CONFIG = {
+    heartWidth: 0.94,
+    centerY: 0.48,
+    thickness: 0.25,
+    cameraDistance: 4.3,
+    depthDim: 0.78,
+    backDim: 0.08,
+    minSquash: 0.52,
+    brightness: 1.25,
+    phraseSize: 28,
+    lineSpacing: 0.74,
+    phraseGap: 0.04,
+    rowMargin: 0.01,
+    textLayers: 2,
+    layerSink: 0.055,
+    layerLight: 0.45,
+    rimSpacing: 0.075,
+    rimInset: 0.025,
+    rimSize: 0.78,
+    rimLight: 0.92,
+    ambientStars: 75,
+    glitterStars: 160,
+    autoSpeed: 0.48
+  };
+
+  let W = 0, H = 0, DPR = 1;
+  let yaw = 0.45;
+  let targetVel = CONFIG.autoSpeed;
+  let isDragging = false;
+  let lastX = 0;
+
+  // --- ГЕНЕРАЦИЯ КОНТУРА СЕРДЦА ---
+  function buildHeartOutline(samples = 1600) {
+    const rawX = new Float64Array(samples);
+    const rawY = new Float64Array(samples);
+    for (let i = 0; i < samples; i++) {
+      const t = (i / samples) * Math.PI * 2;
+      rawX[i] = Math.pow(Math.sin(t), 3);
+      rawY[i] = (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) / 16;
+    }
+
+    // Сглаживание контура (как Gaussian FFT в оригинале)
+    const smoothX = new Float64Array(samples);
+    const smoothY = new Float64Array(samples);
+    const radius = 26;
+    const weights = new Float64Array(radius * 2 + 1);
+    let wSum = 0;
+    for (let k = -radius; k <= radius; k++) {
+      const w = Math.exp(-0.5 * (k / 10) ** 2);
+      weights[k + radius] = w;
+      wSum += w;
+    }
+    for (let i = 0; i < samples; i++) {
+      let sx = 0, sy = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const idx = (i + k + samples) % samples;
+        const w = weights[k + radius];
+        sx += rawX[idx] * w;
+        sy += rawY[idx] * w;
+      }
+      smoothX[i] = sx / wSum;
+      smoothY[i] = sy / wSum;
+    }
+
+    let maxX = 0, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < samples; i++) {
+      if (Math.abs(smoothX[i]) > maxX) maxX = Math.abs(smoothX[i]);
+      if (smoothY[i] < minY) minY = smoothY[i];
+      if (smoothY[i] > maxY) maxY = smoothY[i];
+    }
+
+    const scale = 1.0 / maxX;
+    const midY = 0.5 * (maxY + minY);
+    const outline = [];
+    for (let i = 0; i < samples; i += 2) {
+      outline.push({
+        x: smoothX[i] * scale,
+        y: (smoothY[i] - midY) * scale
+      });
+    }
+    return outline;
+  }
+
+  const outline = buildHeartOutline();
+
+  function edgeDistance(x, y) {
+    let minD2 = Infinity;
+    for (let i = 0; i < outline.length; i += 2) {
+      const dx = x - outline[i].x;
+      const dy = y - outline[i].y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < minD2) minD2 = d2;
+    }
+    return Math.sqrt(minD2);
+  }
+
+  function heartDepth(x, y) {
+    const d = edgeDistance(x, y);
+    return CONFIG.thickness * Math.sqrt(Math.min(Math.max(d / 0.55, 0), 1));
+  }
+
+  function surfaceNormal(x, y, side) {
+    const step = 0.025;
+    const dx = (heartDepth(x + step, y) - heartDepth(x - step, y)) / (2 * step);
+    const dy = (heartDepth(x, y + step) - heartDepth(x, y - step)) / (2 * step);
+    let nx = -side * dx;
+    let ny = -side * dy;
+    let nz = side;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    return { x: nx / len, y: ny / len, z: nz / len };
+  }
+
+  function rowSegments(y, margin) {
+    const xs = [];
+    const n = outline.length;
+    for (let i = 0; i < n; i++) {
+      const a = outline[i];
+      const b = outline[(i + 1) % n];
+      if ((a.y - y) * (b.y - y) < 0) {
+        const share = (y - a.y) / (b.y - a.y);
+        xs.push(a.x + share * (b.x - a.x));
+      }
+    }
+    xs.sort((a, b) => a - b);
+    const pairs = [];
+    for (let k = 0; k + 1 < xs.length; k += 2) {
+      const lo = xs[k] + margin;
+      const hi = xs[k + 1] - margin;
+      if (hi > lo) pairs.push([lo, hi]);
+    }
+    return pairs;
+  }
+
+  // --- КЭШ ТЕКСТУР СЛОВ ---
+  const spriteCache = new Map();
+  function getWordSprite(phraseIdx, fontSize) {
+    const quantizedSize = Math.max(8, Math.round(fontSize / 2) * 2);
+    const key = `${phraseIdx}_${quantizedSize}`;
+    if (spriteCache.has(key)) return spriteCache.get(key);
+
+    const text = PHRASES[phraseIdx];
+    const off = document.createElement('canvas');
+    const octx = off.getContext('2d');
+    const fontStr = `600 ${quantizedSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    octx.font = fontStr;
+    const metrics = octx.measureText(text);
+    const pad = Math.ceil(quantizedSize * 0.45);
+    off.width = Math.ceil(metrics.width) + pad * 2;
+    off.height = Math.ceil(quantizedSize * 1.45) + pad * 2;
+
+    octx.font = fontStr;
+    octx.textAlign = 'center';
+    octx.textBaseline = 'middle';
+    octx.shadowColor = 'rgba(255, 110, 200, 0.95)';
+    octx.shadowBlur = quantizedSize * 0.35;
+    octx.fillStyle = '#ffd6f0';
+    octx.fillText(text, off.width / 2, off.height / 2);
+
+    // Второй проход для яркой сердцевины букв
+    octx.shadowBlur = 0;
+    octx.fillStyle = '#fff0fa';
+    octx.fillText(text, off.width / 2, off.height / 2);
+
+    spriteCache.set(key, off);
+    return off;
+  }
+
+  // --- СБОРКА 3D-ТОЧЕК СЕРДЦА И ИСКР ---
+  let items = [];
+  let stars = [];
+
+  function buildSceneData() {
+    items = [];
+    stars = [];
+
+    const unitPx = (CONFIG.heartWidth * Math.min(W, H * 0.62)) / 2;
+    const measureCtx = document.createElement('canvas').getContext('2d');
+    measureCtx.font = `600 100px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    const widths = PHRASES.map(t => measureCtx.measureText(t).width / 100);
+
+    let seed = 14;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
+
+    const baseSize = CONFIG.phraseSize / unitPx;
+    const frontItems = [];
+
+    for (let layer = 0; layer < CONFIG.textLayers; layer++) {
+      const depthScale = 0.98 - CONFIG.layerSink * layer;
+      const lightMult = Math.pow(CONFIG.layerLight, layer);
+      const offset = layer / CONFIG.textLayers;
+
+      let y = 0.92 - baseSize * CONFIG.lineSpacing * (0.75 + offset);
+      while (y > -0.95 + baseSize * CONFIG.lineSpacing * 0.5) {
+        const swell = CONFIG.cameraDistance / (CONFIG.cameraDistance - heartDepth(0, y));
+        const roomSize = baseSize * swell;
+        const gap = CONFIG.phraseGap * roomSize;
+
+        for (const [lo, hi] of rowSegments(y, CONFIG.rowMargin)) {
+          const chosen = [];
+          let used = 0;
+          let prev = -1;
+          while (true) {
+            const room = hi - lo - used - gap * (chosen.length + 1);
+            const fits = [];
+            for (let p = 0; p < PHRASES.length; p++) {
+              if (p !== prev && widths[p] * roomSize <= room) fits.push(p);
+            }
+            if (!fits.length) break;
+            const pick = fits[Math.floor(rand() * fits.length)];
+            chosen.push(pick);
+            used += widths[pick] * roomSize;
+            prev = pick;
+          }
+          if (chosen.length) {
+            const spare = (hi - lo - used) / (chosen.length + 1);
+            let x = lo + spare;
+            for (const p of chosen) {
+              const w = widths[p] * roomSize;
+              frontItems.push({
+                x: x + w / 2,
+                y,
+                phrase: p,
+                depthScale,
+                lightMult
+              });
+              x += w + spare;
+            }
+          }
+        }
+        y -= baseSize * CONFIG.lineSpacing * swell;
+      }
+    }
+
+    // Передняя и задняя стороны сердца
+    for (const f of frontItems) {
+      const d = heartDepth(f.x, f.y) * f.depthScale;
+      const soft = 0.75 + 0.25 * Math.min(edgeDistance(f.x, f.y) / 0.26, 1);
+
+      items.push({
+        x: f.x, y: f.y, z: d,
+        normal: surfaceNormal(f.x, f.y, 1),
+        phrase: f.phrase,
+        size: CONFIG.phraseSize,
+        light: f.lightMult,
+        soft
+      });
+
+      items.push({
+        x: -f.x, y: f.y, z: -d,
+        normal: surfaceNormal(-f.x, f.y, -1),
+        phrase: f.phrase,
+        size: CONFIG.phraseSize,
+        light: f.lightMult,
+        soft
+      });
+    }
+
+    // Ободок по контуру сердца
+    for (let i = 0; i < outline.length; i += 6) {
+      const p = outline[i];
+      if (p.x <= CONFIG.rimSpacing * 0.5) continue;
+      const prev = outline[(i - 1 + outline.length) % outline.length];
+      const next = outline[(i + 1) % outline.length];
+      const tx = next.x - prev.x;
+      const ty = next.y - prev.y;
+      const len = Math.hypot(tx, ty) || 1;
+      let nx = ty / len;
+      let ny = -tx / len;
+      if (nx * p.x + ny * p.y < 0) { nx = -nx; ny = -ny; }
+      const rx = p.x - nx * CONFIG.rimInset;
+      const ry = p.y - ny * CONFIG.rimInset;
+      const phrase = Math.floor(rand() * PHRASES.length);
+      items.push({
+        x: rx, y: ry, z: 0,
+        normal: { x: nx, y: ny, z: 0 },
+        phrase,
+        size: CONFIG.phraseSize * CONFIG.rimSize,
+        light: CONFIG.rimLight,
+        soft: 1
+      });
+      items.push({
+        x: -rx, y: ry, z: 0,
+        normal: { x: -nx, y: ny, z: 0 },
+        phrase,
+        size: CONFIG.phraseSize * CONFIG.rimSize,
+        light: CONFIG.rimLight,
+        soft: 1
+      });
+    }
+    // Звёзды вокруг сердца
+    for (let i = 0; i < CONFIG.ambientStars / 2; i++) {
+      const p = outline[Math.floor(rand() * outline.length)];
+      const spread = 1.06 + rand() * 0.28;
+      const z = (rand() * 2 - 1) * 0.65;
+      const phase = rand() * Math.PI * 2;
+      const speed = 1.5 + rand() * 2.5;
+      stars.push({ x: p.x * spread, y: p.y * spread, z, phase, speed, base: 0.75 });
+      stars.push({ x: -p.x * spread, y: p.y * spread, z: -z, phase: phase + 1.7, speed, base: 0.75 });
+    }
+    // Блики на самом сердце
+    for (let i = 0; i < CONFIG.glitterStars / 2; i++) {
+      const f = frontItems[Math.floor(rand() * frontItems.length)];
+      const n = surfaceNormal(f.x, f.y, 1);
+      const gx = f.x + n.x * 0.03 + (rand() * 2 - 1) * 0.06;
+      const gy = f.y + n.y * 0.03;
+      const gz = heartDepth(f.x, f.y) + n.z * 0.03;
+      const phase = rand() * Math.PI * 2;
+      const speed = 2.5 + rand() * 4.0;
+      stars.push({ x: gx, y: gy, z: gz, phase, speed, base: 1.0 });
+      stars.push({ x: -gx, y: gy, z: -gz, phase: phase + 2.1, speed, base: 1.0 });
+    }
+  }
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    buildSceneData();
+  }
+  window.addEventListener('resize', resize);
+
+  // --- УПРАВЛЕНИЕ ПАЛЬЦЕМ И МЫШКОЙ ---
+  canvas.addEventListener('pointerdown', (e) => {
+    isDragging = true;
+    lastX = e.clientX;
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!isDragging) return;
+    const dx = e.clientX - lastX;
+    lastX = e.clientX;
+    const delta = (dx / Math.max(W, 320)) * 4.5;
+    yaw += delta;
+    targetVel = delta * 30;
+  });
+  const endDrag = () => { isDragging = false; };
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+
+  // --- ОТРИСОВКА ЗВЁЗДНОЙ ИСКРЫ ---
+  function drawSparkle(x, y, radius, alpha) {
+    if (alpha <= 0.03 || radius < 1) return;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.globalAlpha = Math.min(1, alpha);
+    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, radius);
+    grad.addColorStop(0, 'rgba(255, 250, 254, 1)');
+    grad.addColorStop(0.25, 'rgba(255, 190, 235, 0.85)');
+    grad.addColorStop(1, 'rgba(255, 120, 200, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+    // Лучики крестика
+    ctx.strokeStyle = `rgba(255, 240, 250, ${alpha * 0.9})`;
+    ctx.lineWidth = Math.max(0.8, radius * 0.08);
+    ctx.beginPath();
+    ctx.moveTo(-radius * 1.15, 0);
+    ctx.lineTo(radius * 1.15, 0);
+    ctx.moveTo(0, -radius * 1.15);
+    ctx.lineTo(0, radius * 1.15);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function smoothstep(lo, hi, x) {
+    const t = Math.min(Math.max((x - lo) / (hi - lo), 0), 1);
+    return t * t * (3 - 2 * t);
+  }
+
+  // --- ГЛАВНЫЙ ЦИКЛ АНИМАЦИИ ---
+  const keyLight = { x: -0.45, y: 0.55, z: 0.70 };
+  const kLen = Math.hypot(keyLight.x, keyLight.y, keyLight.z);
+  keyLight.x /= kLen; keyLight.y /= kLen; keyLight.z /= kLen;
+  let prevTime = performance.now();
+
+  function frame(now) {
+    const dt = Math.min((now - prevTime) / 1000, 0.05);
+    prevTime = now;
+    if (!isDragging) {
+      targetVel += (CONFIG.autoSpeed - targetVel) * Math.min(1, dt * 3);
+      yaw += targetVel * dt;
+    }
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    const unit = (CONFIG.heartWidth * Math.min(W, H * 0.62)) / 2;
+    const focal = unit * CONFIG.cameraDistance;
+    const cx = W / 2;
+    const cy = H * CONFIG.centerY;
+
+    // Мягкое неоновое гало позади сердца
+    const halo = ctx.createRadialGradient(cx, cy, unit * 0.1, cx, cy, unit * 1.35);
+    halo.addColorStop(0, 'rgba(255, 115, 195, 0.22)');
+    halo.addColorStop(0.55, 'rgba(255, 80, 175, 0.08)');
+    halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, W, H);
+
+    const c = Math.cos(yaw);
+    const s = Math.sin(yaw);
+    const scaleRatio = unit / ((CONFIG.heartWidth * 1080) / 2);
+    const renderList = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const rx = it.x * c + it.z * s;
+      const rz = -it.x * s + it.z * c;
+      const ry = it.y;
+      const depth = Math.max(CONFIG.cameraDistance - rz, 0.6);
+      const zoom = focal / depth;
+      const sx = cx + rx * zoom;
+      const sy = cy - ry * zoom;
+      const facing = -it.normal.x * s + it.normal.z * c;
+      const nx = it.normal.x * c + it.normal.z * s;
+      const ny = it.normal.y;
+      const front = Math.min(Math.max((rz + 1) / 2, 0), 1);
+      const diffuse = Math.max(nx * keyLight.x + ny * keyLight.y + facing * keyLight.z, 0);
+      let shade = (CONFIG.depthDim + (1 - CONFIG.depthDim) * Math.pow(front, 1.3)) * (0.72 + 0.28 * diffuse);
+      shade *= CONFIG.backDim + (1 - CONFIG.backDim) * smoothstep(-0.35, 0.2, facing);
+      const soft = 1 + (it.soft - 1) * c * c;
+      const alpha = Math.min(Math.max(shade * it.light * CONFIG.brightness * soft, 0), 1);
+      if (alpha <= 0.04) continue;
+      const squash = CONFIG.minSquash + (1 - CONFIG.minSquash) * Math.abs(facing);
+      const px = it.size * scaleRatio * (CONFIG.cameraDistance / depth);
+      renderList.push({
+        z: rz,
+        sx,
+        sy,
+        alpha,
+        squash,
+        px,
+        phrase: it.phrase
+      });
+    }
+
+    // Сортировка от дальних слов к ближним (Z-buffer)
+    renderList.sort((a, b) => a.z - b.z);
+
+    for (let i = 0; i < renderList.length; i++) {
+      const r = renderList[i];
+      const sprite = getWordSprite(r.phrase, r.px);
+      const drawW = sprite.width * (r.px / Math.max(8, Math.round(r.px / 2) * 2)) * r.squash;
+      const drawH = sprite.height * (r.px / Math.max(8, Math.round(r.px / 2) * 2));
+      ctx.globalAlpha = r.alpha;
+      ctx.drawImage(sprite, r.sx - drawW / 2, r.sy - drawH / 2, drawW, drawH);
+    }
+
+    // Отрисовка мерцающих звёзд и бликов
+    ctx.globalCompositeOperation = 'lighter';
+    const timeSec = now * 0.001;
+    for (let i = 0; i < stars.length; i++) {
+      const st = stars[i];
+      const rx = st.x * c + st.z * s;
+      const rz = -st.x * s + st.z * c;
+      const ry = st.y;
+      const depth = Math.max(CONFIG.cameraDistance - rz, 0.6);
+      const zoom = focal / depth;
+      const sx = cx + rx * zoom;
+      const sy = cy - ry * zoom;
+      const twinkle = Math.pow(0.5 + 0.5 * Math.sin(timeSec * st.speed + st.phase), 4);
+      const front = Math.min(Math.max((rz + 1.3) / 2.6, 0), 1);
+      const val = st.base * twinkle * (0.35 + 0.65 * front);
+      const radius = 16 * scaleRatio * (CONFIG.cameraDistance / depth) * (0.5 + 0.8 * val);
+      drawSparkle(sx, sy, radius, val * 1.4);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    requestAnimationFrame(frame);
+  }
+
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
